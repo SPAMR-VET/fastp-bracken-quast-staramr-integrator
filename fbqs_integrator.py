@@ -5,7 +5,7 @@
 # Perform quality check at the same time.
 #
 # Created: 2025-01-29
-# Last Edited: 2025-10-07
+# Last Edited: 2026-06-29
 #
 # Contributors:
 #
@@ -20,9 +20,35 @@ import os
 import re
 import json
 import argparse
+import math
 import numpy as np
 import pandas as pd
 from openpyxl import load_workbook
+
+
+def _canonical_id(v):
+    # numeric ids (e.g. QUAST Assembly 72028.0) -> "72028" to match the fastp string id
+    if v is None:
+        return None
+    if isinstance(v, float):
+        if math.isnan(v) or math.isinf(v):
+            return None
+        return str(int(v)) if v.is_integer() else str(v)
+    if isinstance(v, (int, np.integer)):
+        return str(int(v))
+    s = str(v).strip()
+    return s if s else None
+
+
+def _match_key(v):
+    # match STARAMR ids against fastp/quast ids regardless of separators/case
+    s = _canonical_id(v)
+    return re.sub(r'[^0-9a-z]', '', s.casefold()) if s else ''
+
+
+def _sample_id_for(path):
+    return _canonical_id(extract_sample_id(path)) or os.path.basename(path)
+
 
 def extract_sample_id(file_path):
     try:
@@ -42,7 +68,7 @@ def extract_sample_id(file_path):
         if isinstance(data, dict) and data.get('analysis_software_name') == 'quast':
             for r in data.get('results', []):
                 if r.get('name') == 'quast_report' and isinstance(r.get('content'), list) and r['content']:
-                    assembly = r['content'][0].get('Assembly', None)
+                    assembly = _canonical_id(r['content'][0].get('Assembly', None))
                     if assembly:
                         return assembly
 
@@ -51,7 +77,7 @@ def extract_sample_id(file_path):
             if quast_section and 'results' in quast_section:
                 for r in quast_section['results']:
                     if r.get('name') == 'quast_report' and isinstance(r.get('content'), list) and r['content']:
-                        assembly = r['content'][0].get('Assembly', None)
+                        assembly = _canonical_id(r['content'][0].get('Assembly', None))
                         if assembly:
                             return assembly
 
@@ -245,13 +271,13 @@ def calculate_quality_metrics(fastp, bracken, quast):
     return {'Quality_Module': result, 'Quality_Feedback': '; '.join(fb)}
 
 def process_samples(fastp_files, quast_files, bracken_files=None):
-    fastp_map = {extract_sample_id(p): p for p in fastp_files}
-    quast_map = {extract_sample_id(p): p for p in quast_files}
-    bracken_map = {extract_sample_id(p): p for p in bracken_files} if bracken_files else {}
+    fastp_map = {_sample_id_for(p): p for p in fastp_files}
+    quast_map = {_sample_id_for(p): p for p in quast_files}
+    bracken_map = {_sample_id_for(p): p for p in bracken_files} if bracken_files else {}
     all_samples = set(fastp_map.keys()) | set(quast_map.keys()) | set(bracken_map.keys())
     all_data = []
     seen = set()
-    for sample_id in sorted(all_samples):
+    for sample_id in sorted(all_samples, key=str):
         if sample_id in seen:
             print(f"Warning: duplicate sample ID {sample_id}")
             continue
@@ -359,7 +385,7 @@ def write_enhanced_excel(staramr_xlsx, output_xlsx, fastp_df, quast_df, bracken_
             samp = ids[0] if ids else sdf.columns[0]
 
         sample_id_map = {
-            str(r['sample_id']): {
+            _match_key(r['sample_id']): {
                 'Quality_Module': r['Quality_Module'],
                 'Quality_Feedback': r['Quality_Feedback'],
                 'bracken_main_taxon': r['bracken_main_taxon']
@@ -367,19 +393,19 @@ def write_enhanced_excel(staramr_xlsx, output_xlsx, fastp_df, quast_df, bracken_
             for _, r in quality_df.iterrows()
         }
 
-        qm_new = sdf[samp].astype(str).map(lambda x: sample_id_map.get(x, {}).get('Quality_Module', np.nan))
+        qm_new = sdf[samp].map(lambda x: sample_id_map.get(_match_key(x), {}).get('Quality_Module', np.nan))
         if 'Quality Module' in sdf.columns:
             sdf['Quality Module'] = qm_new.combine_first(sdf['Quality Module'])
         else:
             sdf['Quality Module'] = qm_new
 
-        qmf_new = sdf[samp].astype(str).map(lambda x: sample_id_map.get(x, {}).get('Quality_Feedback', np.nan))
+        qmf_new = sdf[samp].map(lambda x: sample_id_map.get(_match_key(x), {}).get('Quality_Feedback', np.nan))
         if 'Quality Module Feedback' in sdf.columns:
             sdf['Quality Module Feedback'] = qmf_new.combine_first(sdf['Quality Module Feedback'])
         else:
             sdf['Quality Module Feedback'] = qmf_new
 
-        detected = sdf[samp].astype(str).map(lambda x: sample_id_map.get(x, {}).get('bracken_main_taxon', ''))
+        detected = sdf[samp].map(lambda x: sample_id_map.get(_match_key(x), {}).get('bracken_main_taxon', ''))
         if 'Detected main taxon' in sdf.columns:
             sdf['Detected main taxon'] = sdf['Detected main taxon'].fillna('').replace('', detected)
         else:
